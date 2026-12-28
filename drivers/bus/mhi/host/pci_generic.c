@@ -2351,7 +2351,14 @@ static int mhi_pci_suspend_hw(struct device *dev, bool keep_d0, bool use_fast)
 
 		clear_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
 		mhi_pdev->sleep_mode = PSYCHE_SLEEP_NONE;
-		return -EBUSY;
+		/*
+		 * Endpoint started but not in AMSS (e.g. crashed into EDL/SYS_ERR):
+		 * never fail the system suspend here.  Keep the device in D0 and
+		 * let the recovery worker handle it after resume.
+		 */
+		set_bit(MHI_PCI_DEV_KEEP_D0, &mhi_pdev->status);
+		pdev->skip_bus_pm = true;
+		return 0;
 	}
 
 	/* Transition to M3_FAST (Psyche s2idle) or ordinary hardware M3 */
@@ -2371,6 +2378,28 @@ static int mhi_pci_suspend_hw(struct device *dev, bool keep_d0, bool use_fast)
 		if (keep_d0 && mhi_pci_use_health_check(pdev))
 			mod_timer(&mhi_pdev->health_check_timer,
 				  jiffies + HEALTH_CHECK_PERIOD);
+		/*
+		 * A failed suspend must not let the PCI core power the
+		 * endpoint down.  Returning -EBUSY to pci_pm_suspend() only
+		 * aborts the system transition; if skip_bus_pm has not been
+		 * set the device may still be put into D3cold and become
+		 * unreachable.  Hold the device in D0 and report success so
+		 * this device simply stays awake across the s2idle cycle.
+		 */
+		if (keep_d0 && psyche_is_modem_pci(pdev)) {
+			set_bit(MHI_PCI_DEV_KEEP_D0, &mhi_pdev->status);
+			pdev->skip_bus_pm = true;
+			/*
+			 * We return success so pci_pm_suspend() does not abort and
+			 * does not put the endpoint into D3cold.  No M3/M3_FAST
+			 * sleep was entered, so set SUSPENDED and KEEP_D0 keeps the
+			 * pair consistent: resume will see it and just leave the
+			 * device alone (no fast resume, no resume callbacks).
+			 */
+			set_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
+			mhi_pdev->sleep_mode = PSYCHE_SLEEP_NONE;
+			return 0;
+		}
 		return -EBUSY;
 	}
 
@@ -2440,7 +2469,22 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 	}
 
 	if (modem && !psyche_sdx55m_wait_hw_accessible(pdev, mhi_cntrl, 20)) {
+		dev_err(&pdev->dev,
+			 "psyche-resume: hw inaccessible before retry (pci_state=%d link=%d)\n",
+			 pdev->current_state, psyche_pcie2_link_state());
 		int alive = -1;
+
+		/*
+		 * If the endpoint slipped into D3cold (for example because the
+		 * PCI core put it there on a suspend error path), bring it back
+		 * to D0 once before declaring resume inaccessible.  A live
+		 * endpoint that is merely in D3hot/D3cold must not be left dead.
+		 */
+		if (pdev->current_state == PCI_D3cold && !pci_channel_offline(pdev)) {
+			pci_set_power_state(pdev, PCI_D0);
+			if (psyche_sdx55m_wait_hw_accessible(pdev, mhi_cntrl, 20))
+				goto hw_accessible;
+		}
 
 		if (psyche_sdx55m_can_probe(pdev, mhi_cntrl))
 			alive = mhi_pci_is_alive(mhi_cntrl);
@@ -2452,6 +2496,7 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 		goto err_recovery;
 	}
 
+hw_accessible:
 	if (test_and_clear_bit(MHI_PCI_DEV_KEEP_D0, &mhi_pdev->status)) {
 		/* PCI core handles any required configuration restore. */
 		pci_set_master(pdev);
@@ -2494,6 +2539,9 @@ err_recovery:
 	 * suspend exit delaying.
 	 */
 	queue_work(system_long_wq, &mhi_pdev->recovery_work);
+	dev_err(&pdev->dev,
+		 "psyche-resume: err_recovery queued (pci_state=%d link=%d)\n",
+		 pdev->current_state, psyche_pcie2_link_state());
 	pm_runtime_mark_last_busy(dev);
 
 	return 0;
@@ -2550,17 +2598,36 @@ static int __maybe_unused mhi_pci_suspend(struct device *dev)
 	keep_d0 = pm_suspend_target_state == PM_SUSPEND_TO_IDLE;
 	use_fast = keep_d0 && READ_ONCE(psyche_mhi_fast_suspend_en) &&
 		   psyche_is_modem_pci(pdev);
+	/* DIAG: entry state for the s2idle deadlink investigation. */
+	dev_info(&pdev->dev,
+		 "psyche-suspend entry: target=%d keep_d0=%d use_fast=%d started=%d suspended=%d keep_d0b=%d dma_unsafe=%d ee=%#x pm_state=%#x pci_state=%d pending=%d dev_wake=%d link=%d awake=%d\n",
+		 (int)pm_suspend_target_state, keep_d0, use_fast,
+		 test_bit(MHI_PCI_DEV_STARTED, &m->status),
+		 test_bit(MHI_PCI_DEV_SUSPENDED, &m->status),
+		 test_bit(MHI_PCI_DEV_KEEP_D0, &m->status),
+		 test_bit(MHI_PCI_DEV_DMA_UNSAFE, &m->status),
+		 READ_ONCE(m->mhi_cntrl.ee), READ_ONCE(m->mhi_cntrl.pm_state),
+		 pdev->current_state, atomic_read(&m->mhi_cntrl.pending_pkts),
+		 atomic_read(&m->mhi_cntrl.dev_wake), psyche_pcie2_link_state(),
+		 pm_wakeup_pending());
 	/*
 	 * Fast-suspended modem may already have autonomous M0/M2 activity and
 	 * pending event rings; reconcile immediately on resume rather than
 	 * deferring behind userspace thaw (0095 applies to hardware M3 only).
 	 */
 	m->defer_m0 = keep_d0 && !use_fast && READ_ONCE(psyche_efs_defer_m0);
-	if (test_and_set_bit(MHI_PCI_DEV_SUSPENDED, &m->status))
+	if (test_and_set_bit(MHI_PCI_DEV_SUSPENDED, &m->status)) {
+		dev_info(&pdev->dev, "psyche-suspend: already SUSPENDED, skip\n");
 		return 0;
+	}
 	if (pdev->is_physfn)
 		timer_delete_sync(&m->health_check_timer);
 	ret = mhi_pci_suspend_hw(dev, keep_d0, use_fast);
+	dev_info(&pdev->dev,
+		 "psyche-suspend done: ret=%d sleep_mode=%d keep_d0b=%d skip_bus_pm=%d pci_state=%d\n",
+		 ret, (int)m->sleep_mode,
+		 test_bit(MHI_PCI_DEV_KEEP_D0, &m->status), pdev->skip_bus_pm,
+		 pdev->current_state);
 	if (ret)
 		psyche_sleep_put(m);
 	return ret;
@@ -2579,8 +2646,22 @@ static int __maybe_unused mhi_pci_resume(struct device *dev)
 	}
 
 	guard(mutex)(&m->sleep_lock);
-	if (!m->sleep_disabled || m->defer_m0_pending || m->removing)
+	if (!m->sleep_disabled || m->defer_m0_pending || m->removing) {
+		dev_info(&pdev->dev,
+			 "psyche-resume early: sleep_disabled=%d defer_m0_pending=%d removing=%d\n",
+			 m->sleep_disabled, m->defer_m0_pending, m->removing);
 		return 0;
+	}
+	dev_info(&pdev->dev,
+		 "psyche-resume entry: sleep_mode=%d defer_m0=%d suspended=%d keep_d0b=%d started=%d dma_unsafe=%d ee=%#x pm_state=%#x pci_state=%d suspended_b=%d\n",
+		 (int)m->sleep_mode, m->defer_m0,
+		 test_bit(MHI_PCI_DEV_SUSPENDED, &m->status),
+		 test_bit(MHI_PCI_DEV_KEEP_D0, &m->status),
+		 test_bit(MHI_PCI_DEV_STARTED, &m->status),
+		 test_bit(MHI_PCI_DEV_DMA_UNSAFE, &m->status),
+		 READ_ONCE(m->mhi_cntrl.ee), READ_ONCE(m->mhi_cntrl.pm_state),
+		 pdev->current_state,
+		 test_bit(MHI_PCI_DEV_SUSPENDED, &m->status));
 
 	if (m->defer_m0 && m->sleep_mode != PSYCHE_SLEEP_FAST &&
 	    test_bit(MHI_PCI_DEV_SUSPENDED, &m->status) &&

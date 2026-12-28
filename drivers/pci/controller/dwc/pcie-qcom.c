@@ -4663,6 +4663,7 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct pci_host_bridge *bridge;
 	struct qcom_pcie *pcie;
+	struct pci_dev *modem = NULL;
 	bool rc2;
 	int ret = 0;
 
@@ -4685,6 +4686,16 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 
 	rc2 = pcie == READ_ONCE(psyche_pcie2);
 	bridge = pcie->pci->pp.bridge;
+	if (rc2 && bridge && bridge->bus) {
+		struct pci_dev *ep;
+
+		list_for_each_entry(ep, &bridge->bus->devices, bus_list) {
+			if (ep->vendor == PCI_VENDOR_ID_QCOM && ep->device == 0x0306) {
+				modem = ep;
+				break;
+			}
+		}
+	}
 	if (pcie->wake_gpio &&
 	    (rc2 ? dw_pcie_link_up(pcie->pci) : pcie->wake_irq_armed) &&
 	    gpiod_get_raw_value(pcie->wake_gpio) == 0) {
@@ -4754,6 +4765,14 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 #endif
 	if (!ret && !pcie->suspended)
 		ret = psyche_drv_suspend(pcie);
+	if (ret && rc2 && pm_suspend_target_state == PM_SUSPEND_TO_IDLE && modem) {
+		/* pci_pm_suspend() clears skip_bus_pm before this noirq callback. */
+		modem->skip_bus_pm = true;
+		dev_warn(dev,
+			 "SDX55M hold D0 after RC suspend failure: ret=%d state=%d link=%d wake=%d\n",
+			 ret, modem->current_state, dw_pcie_link_up(pcie->pci),
+			 pcie->wake_gpio ? gpiod_get_raw_value(pcie->wake_gpio) : -1);
+	}
 	return ret;
 }
 
