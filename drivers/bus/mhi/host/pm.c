@@ -1318,10 +1318,31 @@ static int psyche_m0_blocked(struct device *dev, const char *why)
 	return -EIO;
 }
 
+/*
+ * The modem endpoint is only truly reachable when its config space still
+ * answers with the device ID the PCI core probed.  Unlike a DLLA/LTSSM
+ * sample this catches a link that is "up" while the endpoint itself has
+ * gone unresponsive (the D3cold window that broke fast resume).
+ */
+static bool psyche_mhi_ep_cfg_alive(struct mhi_controller *mhi_cntrl)
+{
+	struct device *dev = mhi_cntrl->cntrl_dev;
+	struct pci_dev *pdev;
+	u16 id;
+
+	if (!dev_is_pci(dev))
+		return true;
+	pdev = to_pci_dev(dev);
+	if (pci_read_config_word(pdev, PCI_DEVICE_ID, &id))
+		return false;
+	return id == pdev->device;
+}
+
 static bool psyche_mhi_rc_resume_ready(struct mhi_controller *mhi_cntrl)
 {
 	if (psyche_is_modem(mhi_cntrl))
-		return psyche_pcie2_resume_ready();
+		return psyche_pcie2_resume_ready() &&
+		       psyche_mhi_ep_cfg_alive(mhi_cntrl);
 	if (psyche_is_wifi(mhi_cntrl))
 		return psyche_pcie0_resume_ready();
 	return true;
@@ -1932,6 +1953,29 @@ bool psyche_mhi_is_operational(struct mhi_controller *mhi_cntrl)
 }
 EXPORT_SYMBOL_GPL(psyche_mhi_is_operational);
 
+/*
+ * Psyche SDX55M can wake from M2 after the host writes MHI_WAKE_DB without
+ * reporting the hardware M0 transition through the control event ring.
+ * Observe the hardware state and synchronise the host PM state in that case.
+ */
+static bool psyche_mhi_m2_wake_reconcile(struct mhi_controller *mhi_cntrl)
+{
+	enum mhi_state hw_state;
+
+	if (READ_ONCE(mhi_cntrl->pm_state) != MHI_PM_M2 ||
+	    READ_ONCE(mhi_cntrl->dev_state) != MHI_STATE_M2)
+		return false;
+
+	hw_state = mhi_get_mhi_state(mhi_cntrl);
+	if (hw_state != MHI_STATE_M0)
+		return false;
+
+	dev_info_ratelimited(&mhi_cntrl->mhi_dev->dev,
+			     "SDX55M M2 wake reached hardware M0 without state-change event; syncing host state\n");
+	mhi_pm_m0_transition(mhi_cntrl);
+	return READ_ONCE(mhi_cntrl->pm_state) == MHI_PM_M0;
+}
+
 int __mhi_device_get_sync(struct mhi_controller *mhi_cntrl)
 {
 	int ret;
@@ -1952,10 +1996,36 @@ int __mhi_device_get_sync(struct mhi_controller *mhi_cntrl)
 	}
 	read_unlock_bh(&mhi_cntrl->pm_lock);
 
-	ret = wait_event_timeout(mhi_cntrl->state_event,
-				 mhi_cntrl->pm_state == MHI_PM_M0 ||
-				 MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state),
-				 msecs_to_jiffies(mhi_cntrl->timeout_ms));
+	if (mhi_cntrl->name && !strcmp(mhi_cntrl->name, "qcom-sdx55m") &&
+	    READ_ONCE(mhi_cntrl->pm_state) == MHI_PM_M2) {
+		unsigned long deadline =
+			jiffies + msecs_to_jiffies(mhi_cntrl->timeout_ms);
+
+		for (;;) {
+			unsigned long left = deadline - jiffies;
+
+			if (time_after_eq(jiffies, deadline)) {
+				ret = 0;
+				break;
+			}
+			ret = wait_event_timeout(mhi_cntrl->state_event,
+				READ_ONCE(mhi_cntrl->pm_state) == MHI_PM_M0 ||
+				MHI_PM_IN_ERROR_STATE(READ_ONCE(mhi_cntrl->pm_state)),
+				min_t(unsigned long, left, msecs_to_jiffies(20)));
+			if (READ_ONCE(mhi_cntrl->pm_state) == MHI_PM_M0 ||
+			    MHI_PM_IN_ERROR_STATE(READ_ONCE(mhi_cntrl->pm_state)))
+				break;
+			if (psyche_mhi_m2_wake_reconcile(mhi_cntrl)) {
+				ret = 1;
+				break;
+			}
+		}
+	} else {
+		ret = wait_event_timeout(mhi_cntrl->state_event,
+					 mhi_cntrl->pm_state == MHI_PM_M0 ||
+					 MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state),
+					 msecs_to_jiffies(mhi_cntrl->timeout_ms));
+	}
 
 	if (!ret || MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
 		read_lock_bh(&mhi_cntrl->pm_lock);

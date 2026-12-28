@@ -364,35 +364,73 @@ static const struct mhi_controller_config mhi_qcom_sa8775p_config = {
 	.doorbell = MHI_DB_BRST_DISABLE, .offload_channel = true, \
 }
 
+/*
+ * SDX55M channel table aligned with the stock MIUI 14 vendor_boot DT
+ * (soc/qcom,pcie@1c10000/pcie2_rp/qcom,mhi@0/mhi_channels).
+ *
+ * Names consumed by the 6.18 vendor modules are kept as-is: "QMI" (not the
+ * stock label "QMI0") is what mhi_wwan_ctrl matches, while the new QMI1,
+ * QDSS, DCI and control channels intentionally get their stock names so no
+ * existing driver binds to them by accident.
+ */
 static const struct mhi_channel_config modem_qcom_psyche_sdx55_channels[] = {
-	MHI_CHANNEL_CONFIG_UL_SBL(2, "SAHARA", 64, 1),
-	MHI_CHANNEL_CONFIG_DL_SBL(3, "SAHARA", 64, 1),
-	MHI_CHANNEL_CONFIG_UL(4, "DIAG", 32, 1),
-	MHI_CHANNEL_CONFIG_DL(5, "DIAG", 32, 1),
+	MHI_CHANNEL_CONFIG_UL(0, "LOOPBACK", 64, 2),
+	MHI_CHANNEL_CONFIG_DL(1, "LOOPBACK", 64, 2),
+	MHI_CHANNEL_CONFIG_UL_SBL(2, "SAHARA", 128, 1),
+	MHI_CHANNEL_CONFIG_DL_SBL(3, "SAHARA", 128, 1),
+	MHI_CHANNEL_CONFIG_UL(4, "DIAG", 64, 1),
+	MHI_CHANNEL_CONFIG_DL(5, "DIAG", 64, 3),
+	MHI_CHANNEL_CONFIG_UL(8, "QDSS", 64, 1),
+	MHI_CHANNEL_CONFIG_DL(9, "QDSS", 128, 1),
 	MHI_CHANNEL_CONFIG_UL(10, "EFS", 64, 1),
 	{
 		.num = 11, .name = "EFS", .num_elements = 64, .event_ring = 1,
 		.dir = DMA_FROM_DEVICE, .ee_mask = BIT(MHI_EE_AMSS),
 		.doorbell = MHI_DB_BRST_DISABLE, .wake_capable = true,
 	},
-	MHI_CHANNEL_CONFIG_UL(14, "QMI", 32, 2),
-	MHI_CHANNEL_CONFIG_DL(15, "QMI", 32, 2),
+	MHI_CHANNEL_CONFIG_UL(14, "QMI", 64, 1),
+	MHI_CHANNEL_CONFIG_DL(15, "QMI", 64, 2),
+	MHI_CHANNEL_CONFIG_UL(16, "QMI1", 64, 3),
+	MHI_CHANNEL_CONFIG_DL(17, "QMI1", 64, 3),
+	MHI_CHANNEL_CONFIG_UL(18, "IP_CTRL", 64, 1),
+	{
+		.num = 19, .name = "IP_CTRL", .num_elements = 64, .event_ring = 1,
+		.dir = DMA_FROM_DEVICE, .ee_mask = BIT(MHI_EE_AMSS),
+		.doorbell = MHI_DB_BRST_DISABLE, .auto_queue = true,
+	},
 	MHI_CHANNEL_CONFIG_UL(20, "IPCR", 64, 2),
-	MHI_CHANNEL_CONFIG_DL(21, "IPCR", 64, 2),
-	MHI_CHANNEL_CONFIG_UL(32, "DUN", 32, 3),
-	MHI_CHANNEL_CONFIG_DL(33, "DUN", 32, 3),
+	{
+		.num = 21, .name = "IPCR", .num_elements = 64, .event_ring = 2,
+		.dir = DMA_FROM_DEVICE, .ee_mask = BIT(MHI_EE_AMSS),
+		.doorbell = MHI_DB_BRST_DISABLE, .auto_queue = true,
+	},
+	MHI_CHANNEL_CONFIG_UL(22, "TF", 64, 2),
+	MHI_CHANNEL_CONFIG_DL(23, "TF", 64, 2),
+	{
+		.num = 25, .name = "BL", .num_elements = 32, .event_ring = 1,
+		.dir = DMA_FROM_DEVICE, .ee_mask = BIT(MHI_EE_SBL),
+		.doorbell = MHI_DB_BRST_DISABLE, .auto_queue = true,
+	},
+	MHI_CHANNEL_CONFIG_UL(26, "DCI", 64, 3),
+	MHI_CHANNEL_CONFIG_DL(27, "DCI", 64, 3),
+	MHI_CHANNEL_CONFIG_UL(32, "DUN", 64, 3),
+	MHI_CHANNEL_CONFIG_DL(33, "DUN", 64, 3),
 	MHI_CHANNEL_CONFIG_UL_FP(34, "FIREHOSE", 32, 0),
 	MHI_CHANNEL_CONFIG_DL_FP(35, "FIREHOSE", 32, 0),
 	PSYCHE_OFFLOAD(50, "ADSP_0", 4),
 	PSYCHE_OFFLOAD(51, "ADSP_1", 4),
+	PSYCHE_OFFLOAD(52, "SLPI_0", 5),
+	PSYCHE_OFFLOAD(53, "SLPI_1", 5),
 	PSYCHE_OFFLOAD(70, "ADSP_2", 4),
 	PSYCHE_OFFLOAD(71, "ADSP_3", 4),
+	PSYCHE_OFFLOAD(72, "SLPI_2", 5),
+	PSYCHE_OFFLOAD(73, "SLPI_3", 5),
 	PSYCHE_OFFLOAD(80, "AUDIO_VOICE_0", 0),
 	{
 		.num = 100,
 		.name = "IP_HW0",
 		.num_elements = 512,
-		.event_ring = 5,
+		.event_ring = 7,
 		.dir = DMA_TO_DEVICE,
 		.ee_mask = BIT(MHI_EE_AMSS),
 		.pollcfg = 0,
@@ -405,7 +443,7 @@ static const struct mhi_channel_config modem_qcom_psyche_sdx55_channels[] = {
 		.num = 101,
 		.name = "IP_HW0",
 		.num_elements = 512,
-		.event_ring = 6,
+		.event_ring = 8,
 		.dir = DMA_FROM_DEVICE,
 		.ee_mask = BIT(MHI_EE_AMSS),
 		.pollcfg = 0,
@@ -415,97 +453,273 @@ static const struct mhi_channel_config modem_qcom_psyche_sdx55_channels[] = {
 		.doorbell_mode_switch = false,
 	},
 	{
-		.num = 109,
-		.name = "RMNET_CTL",
-		.num_elements = 128,
-		.event_ring = 7,
-		.dir = DMA_TO_DEVICE,
-		.ee_mask = BIT(MHI_EE_AMSS),
-		.pollcfg = 0,
+		.num = 102, .name = "IP_HW_ADPL", .num_elements = 1, .event_ring = 9,
+		.dir = DMA_FROM_DEVICE, .ee_mask = BIT(MHI_EE_AMSS),
+		.doorbell = MHI_DB_BRST_DISABLE, .lpm_notify = true,
+		.offload_channel = true,
+	},
+	{
+		.num = 103, .name = "IP_HW_QDSS", .num_elements = 128, .event_ring = 10,
+		.dir = DMA_FROM_DEVICE, .ee_mask = BIT(MHI_EE_AMSS),
 		.doorbell = MHI_DB_BRST_DISABLE,
-		.lpm_notify = false,
-		.offload_channel = false,
+	},
+	{
+		.num = 104, .name = "IP_HW0_RSC", .num_elements = 512,
+		.local_elements = 3078, .event_ring = 8,
+		.dir = DMA_FROM_DEVICE, .type = MHI_CH_TYPE_INBOUND_COALESCED,
+		.ee_mask = BIT(MHI_EE_AMSS), .doorbell = MHI_DB_BRST_ENABLE,
+	},
+	{
+		.num = 105, .name = "IP_HW_MHIP_0", .num_elements = 1, .event_ring = 11,
+		.dir = DMA_TO_DEVICE, .ee_mask = BIT(MHI_EE_AMSS),
+		.doorbell = MHI_DB_BRST_DISABLE, .offload_channel = true,
+	},
+	{
+		.num = 106, .name = "IP_HW_MHIP_0", .num_elements = 1, .event_ring = 12,
+		.dir = DMA_FROM_DEVICE, .ee_mask = BIT(MHI_EE_AMSS),
+		.doorbell = MHI_DB_BRST_DISABLE, .lpm_notify = true,
+		.offload_channel = true,
+	},
+	{
+		.num = 107, .name = "IP_HW_MHIP_1", .num_elements = 1, .event_ring = 13,
+		.dir = DMA_TO_DEVICE, .ee_mask = BIT(MHI_EE_AMSS),
+		.doorbell = MHI_DB_BRST_DISABLE, .offload_channel = true,
+	},
+	{
+		.num = 108, .name = "IP_HW_MHIP_1", .num_elements = 1, .event_ring = 14,
+		.dir = DMA_FROM_DEVICE, .ee_mask = BIT(MHI_EE_AMSS),
+		.doorbell = MHI_DB_BRST_DISABLE, .lpm_notify = true,
+		.offload_channel = true,
+	},
+	{
+		.num = 109, .name = "RMNET_CTL", .num_elements = 128, .event_ring = 15,
+		.dir = DMA_TO_DEVICE, .ee_mask = BIT(MHI_EE_AMSS),
+		.pollcfg = 0, .doorbell = MHI_DB_BRST_DISABLE,
+		.lpm_notify = false, .offload_channel = false,
 		.doorbell_mode_switch = false,
 	},
 	{
-		.num = 110,
-		.name = "RMNET_CTL",
-		.num_elements = 128,
-		.event_ring = 8,
-		.dir = DMA_FROM_DEVICE,
-		.ee_mask = BIT(MHI_EE_AMSS),
-		.pollcfg = 0,
-		.doorbell = MHI_DB_BRST_DISABLE,
-		.lpm_notify = false,
-		.offload_channel = false,
+		.num = 110, .name = "RMNET_CTL", .num_elements = 128, .event_ring = 16,
+		.dir = DMA_FROM_DEVICE, .ee_mask = BIT(MHI_EE_AMSS),
+		.pollcfg = 0, .doorbell = MHI_DB_BRST_DISABLE,
+		.lpm_notify = false, .offload_channel = false,
 		.doorbell_mode_switch = false,
 	},
 };
 
+/*
+ * SDX55M event table aligned with the same stock DT (mhi_events).
+ *
+ * 6.18 mapping notes:
+ *  - Software rings (ER0..ER6) precede the hardware rings (ER7..ER16), as the
+ *    MHICFG NHWER field counts the trailing hardware rings (10 like stock).
+ *  - All rings share IRQ 0: for SDX55M mhi_pci_get_irqs() falls back to a
+ *    single MSI and overwrites every event .irq with 0.
+ *  - Stock msi/priority values are not representable in struct
+ *    mhi_event_config (fixed shared MSI, core priority fixed to 1).
+ *  - Stock ER7/ER8 (IP_HW0) set client-manage; mainline mhi_net needs the
+ *    core tasklet to process these rings, so client_managed stays false.
+ *  - ER6 is the stock BW-scale ring (data-type 3, no channel). 6.18 has no
+ *    BW-scale handler, so it is exposed as a plain SW data ring; events on
+ *    unconfigured channels are recycled without dispatch.
+ *  - Offload rings (ER4, ER5, ER9, ER11..ER14) are left to client drivers
+ *    (mhi_sat owns ER4); ER5 and ER9/ER11..ER14 stay unconfigured like the
+ *    client-managed stock rings they mirror.
+ */
 static struct mhi_event_config modem_qcom_psyche_sdx55_events[] = {
-	MHI_EVENT_CONFIG_CTRL(0, 64),
-	MHI_EVENT_CONFIG_DATA(1, 256),
-	MHI_EVENT_CONFIG_SW_DATA(2, 256),
-	MHI_EVENT_CONFIG_SW_DATA(3, 256),
-	{	/* SW ER 4 must precede all hardware rings. */
+	/* ER0: control ring, 32 elements (stock mhi,data-type = 1). */
+	{
+		.num_elements = 32,
+		.irq_moderation_ms = 0,
+		.irq = 0,
+		.channel = U32_MAX,
+		.priority = 1,
+		.mode = MHI_DB_BRST_DISABLE,
+		.data_type = MHI_ER_CTRL,
+	},
+	/* ER1: shared software data ring (DIAG UL, SAHARA, EFS, QDSS, QMI, ...) */
+	{
+		.num_elements = 256,
+		.irq_moderation_ms = 0,
+		.irq = 0,
+		.channel = U32_MAX,
+		.priority = 1,
+		.mode = MHI_DB_BRST_DISABLE,
+		.data_type = MHI_ER_DATA,
+	},
+	/* ER2: shared software data ring (QMI DL, IPCR, TF, LOOPBACK) */
+	{
+		.num_elements = 256,
+		.irq_moderation_ms = 0,
+		.irq = 0,
+		.channel = U32_MAX,
+		.priority = 1,
+		.mode = MHI_DB_BRST_DISABLE,
+		.data_type = MHI_ER_DATA,
+	},
+	/* ER3: shared software data ring (DIAG DL, QMI1, DCI, DUN) */
+	{
+		.num_elements = 256,
+		.irq_moderation_ms = 0,
+		.irq = 0,
+		.channel = U32_MAX,
+		.priority = 1,
+		.mode = MHI_DB_BRST_DISABLE,
+		.data_type = MHI_ER_DATA,
+	},
+	/* ER4: ADSP offload ring, client managed by mhi_sat. */
+	{
 		.num_elements = 512,
 		.irq_moderation_ms = 5,
 		.irq = 0,
-		.priority = 1,
 		.channel = U32_MAX,
+		.priority = 1,
 		.mode = MHI_DB_BRST_ENABLE,
 		.data_type = MHI_ER_DATA,
-		.hardware_event = false,
 		.client_managed = true,
 		.offload_channel = true,
 	},
+	/* ER5: SLPI offload ring (no 6.18 client). */
+	{
+		.num_elements = 512,
+		.irq_moderation_ms = 5,
+		.irq = 0,
+		.channel = U32_MAX,
+		.priority = 1,
+		.mode = MHI_DB_BRST_ENABLE,
+		.data_type = MHI_ER_DATA,
+		.client_managed = true,
+		.offload_channel = true,
+	},
+	/* ER6: stock BW-scale ring (data-type 3) exposed as SW data ring. */
+	{
+		.num_elements = 64,
+		.irq_moderation_ms = 0,
+		.irq = 0,
+		.channel = U32_MAX,
+		.priority = 1,
+		.mode = MHI_DB_BRST_DISABLE,
+		.data_type = MHI_ER_DATA,
+	},
+	/* ER7: IP_HW0 UL hardware ring (channel 100). */
 	{
 		.num_elements = 1024,
 		.irq_moderation_ms = 5,
-		.irq = 6,
+		.irq = 0,
+		.channel = 100,
 		.priority = 1,
 		.mode = MHI_DB_BRST_ENABLE,
 		.data_type = MHI_ER_DATA,
 		.hardware_event = true,
-		.client_managed = false,
-		.offload_channel = false,
-		.channel = 100,
 	},
+	/* ER8: IP_HW0 DL hardware ring (channel 101, RSC channel 104 uses it too). */
 	{
 		.num_elements = 2048,
 		.irq_moderation_ms = 5,
-		.irq = 7,
+		.irq = 0,
+		.channel = 101,
 		.priority = 1,
 		.mode = MHI_DB_BRST_ENABLE,
 		.data_type = MHI_ER_DATA,
 		.hardware_event = true,
-		.client_managed = false,
-		.offload_channel = false,
-		.channel = 101,
 	},
+	/* ER9: IP_HW_ADPL offload hardware ring (channel 102, stock 0 elements). */
+	{
+		.num_elements = 0,
+		.irq_moderation_ms = 0,
+		.irq = 0,
+		.channel = 102,
+		.priority = 1,
+		.mode = MHI_DB_BRST_ENABLE,
+		.data_type = MHI_ER_DATA,
+		.hardware_event = true,
+		.client_managed = true,
+		.offload_channel = true,
+	},
+	/* ER10: IP_HW_QDSS hardware ring (channel 103). */
+	{
+		.num_elements = 1024,
+		.irq_moderation_ms = 5,
+		.irq = 0,
+		.channel = 103,
+		.priority = 1,
+		.mode = MHI_DB_BRST_DISABLE,
+		.data_type = MHI_ER_DATA,
+		.hardware_event = true,
+	},
+	/* ER11: IP_HW_MHIP_0 UL offload hardware ring (channel 105). */
+	{
+		.num_elements = 0,
+		.irq_moderation_ms = 0,
+		.irq = 0,
+		.channel = 105,
+		.priority = 1,
+		.mode = MHI_DB_BRST_ENABLE,
+		.data_type = MHI_ER_DATA,
+		.hardware_event = true,
+		.client_managed = true,
+		.offload_channel = true,
+	},
+	/* ER12: IP_HW_MHIP_0 DL offload hardware ring (channel 106). */
+	{
+		.num_elements = 0,
+		.irq_moderation_ms = 0,
+		.irq = 0,
+		.channel = 106,
+		.priority = 1,
+		.mode = MHI_DB_BRST_ENABLE,
+		.data_type = MHI_ER_DATA,
+		.hardware_event = true,
+		.client_managed = true,
+		.offload_channel = true,
+	},
+	/* ER13: IP_HW_MHIP_1 UL offload hardware ring (channel 107). */
+	{
+		.num_elements = 0,
+		.irq_moderation_ms = 0,
+		.irq = 0,
+		.channel = 107,
+		.priority = 1,
+		.mode = MHI_DB_BRST_ENABLE,
+		.data_type = MHI_ER_DATA,
+		.hardware_event = true,
+		.client_managed = true,
+		.offload_channel = true,
+	},
+	/* ER14: IP_HW_MHIP_1 DL offload hardware ring (channel 108). */
+	{
+		.num_elements = 0,
+		.irq_moderation_ms = 0,
+		.irq = 0,
+		.channel = 108,
+		.priority = 1,
+		.mode = MHI_DB_BRST_ENABLE,
+		.data_type = MHI_ER_DATA,
+		.hardware_event = true,
+		.client_managed = true,
+		.offload_channel = true,
+	},
+	/* ER15: RMNET_CTL UL hardware ring (channel 109). */
 	{
 		.num_elements = 1024,
 		.irq_moderation_ms = 1,
-		.irq = 8,
+		.irq = 0,
+		.channel = 109,
 		.priority = 1,
 		.mode = MHI_DB_BRST_DISABLE,
 		.data_type = MHI_ER_DATA,
 		.hardware_event = true,
-		.client_managed = false,
-		.offload_channel = false,
-		.channel = 109,
 	},
+	/* ER16: RMNET_CTL DL hardware ring (channel 110). */
 	{
 		.num_elements = 1024,
 		.irq_moderation_ms = 0,
-		.irq = 9,
+		.irq = 0,
+		.channel = 110,
 		.priority = 1,
 		.mode = MHI_DB_BRST_DISABLE,
 		.data_type = MHI_ER_DATA,
 		.hardware_event = true,
-		.client_managed = false,
-		.offload_channel = false,
-		.channel = 110,
 	},
 };
 
@@ -1197,6 +1411,9 @@ MODULE_DEVICE_TABLE(pci, mhi_pci_id_table);
 static bool psyche_efs_defer_m0 = true;
 module_param(psyche_efs_defer_m0, bool, 0644);
 
+#define MHI_SDX55M_RECOVERY_RETRIES	15
+#define MHI_SDX55M_RECOVERY_DELAY_MS	200
+
 static bool psyche_mhi_fast_suspend_en = true;
 module_param_named(psyche_mhi_fast_suspend, psyche_mhi_fast_suspend_en, bool, 0644);
 MODULE_PARM_DESC(psyche_mhi_fast_suspend,
@@ -1218,7 +1435,7 @@ enum mhi_pci_device_status {
 struct mhi_pci_device {
 	struct mhi_controller mhi_cntrl;
 	struct pci_saved_state *pci_state;
-	struct work_struct recovery_work;
+	struct delayed_work recovery_work;
 	struct timer_list health_check_timer;
 	unsigned long status;
 	bool reset_on_remove;
@@ -1232,6 +1449,7 @@ struct mhi_pci_device {
 	bool defer_m0;
 	bool defer_m0_pending;
 	bool removing;
+	unsigned int recovery_retry;
 };
 
 static int mhi_pci_read_reg(struct mhi_controller *mhi_cntrl,
@@ -1261,7 +1479,7 @@ static void mhi_pci_status_cb(struct mhi_controller *mhi_cntrl,
 		if (psyche_is_modem_pci(pdev) &&
 		    MHI_PM_IN_FATAL_STATE(READ_ONCE(mhi_cntrl->pm_state))) {
 			if (!READ_ONCE(m->removing))
-				queue_work(system_long_wq, &m->recovery_work);
+				queue_delayed_work(system_long_wq, &m->recovery_work, 0);
 			break;
 		}
 		fallthrough;
@@ -1505,6 +1723,51 @@ static bool psyche_pci_live_cfg_intact(struct pci_dev *pdev)
 	return true;
 }
 
+/* Only for retained system sleep. A failed PMCSR read can leave a stale
+ * D3cold cache. Never touch the endpoint until RC2 reports DLL active.
+ * Do not assume that config or MSI survived a real power loss.
+ */
+static bool psyche_sdx55m_resume_retry(struct pci_dev *pdev,
+				      struct mhi_pci_device *m)
+{
+	struct mhi_controller *c = &m->mhi_cntrl;
+	ktime_t start = ktime_get();
+	ktime_t deadline = ktime_add_ms(start, 80);
+	u32 id;
+	unsigned int stable = 0;
+
+	if (!test_bit(MHI_PCI_DEV_KEEP_D0, &m->status))
+		return false;
+
+	do {
+		if (READ_ONCE(m->removing) || pci_channel_offline(pdev) ||
+		    test_bit(MHI_PCI_DEV_DMA_UNSAFE, &m->status) ||
+		    MHI_PM_IN_FATAL_STATE(READ_ONCE(c->pm_state)))
+			return false;
+
+		if (psyche_pcie2_link_state() != PSYCHE_PCIE_LINK_UP) {
+			stable = 0;
+		} else if (++stable >= 2 &&
+			   !pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) &&
+			   id == ((u32)pdev->device << 16 | pdev->vendor)) {
+			if (pdev->current_state != PCI_D0 &&
+			    pci_set_power_state(pdev, PCI_D0))
+				return false;
+			if (!psyche_sdx55m_hw_accessible(pdev, c) ||
+			    !psyche_pci_live_cfg_intact(pdev))
+				return false;
+			dev_info(&pdev->dev, "SDX55M retained link back after %lld us\n",
+				 ktime_us_delta(ktime_get(), start));
+			return true;
+		}
+		usleep_range(1000, 1500);
+	} while (ktime_before(ktime_get(), deadline));
+
+	dev_warn_ratelimited(&pdev->dev, "SDX55M retained link timeout: link=%d pci=%d\n",
+			     psyche_pcie2_link_state(), pdev->current_state);
+	return false;
+}
+
 static int mhi_pci_get_irqs(struct mhi_controller *mhi_cntrl,
 			    const struct mhi_controller_config *mhi_cntrl_config)
 {
@@ -1695,9 +1958,56 @@ static bool psyche_sdx55m_reconcile_amss(struct pci_dev *pdev, struct mhi_contro
 	return false;
 }
 
+/*
+ * Last-resort link recovery for the SDX55M endpoint.  The previous recovery
+ * loop only polled for the link; once the endpoint is wedged (LTSSM stuck in
+ * Recovery or D3cold) polling alone can never bring it back.  Toggle the
+ * secondary bus reset on the RC2 root port (host-side config space only,
+ * always reachable) and wait for the link and the endpoint config space to
+ * come back.  Caller must already have torn the MHI controller down.
+ */
+static bool psyche_sdx55m_sbr_recover(struct pci_dev *pdev,
+				      struct mhi_controller *mhi_cntrl)
+{
+	struct pci_dev *rp = pci_upstream_bridge(pdev);
+	ktime_t deadline;
+	int err;
+
+	if (!rp || !rp->bus || rp->bus->self == rp ||
+	    pci_channel_offline(rp))
+		return false;
+
+	dev_warn(&pdev->dev, "SDX55M link recovery: secondary bus reset via %s\n",
+		 pci_name(rp));
+
+	err = pci_bridge_secondary_bus_reset(rp);
+	if (err) {
+		dev_warn(&pdev->dev, "SDX55M SBR failed: %d\n", err);
+		return false;
+	}
+
+	deadline = ktime_add_ms(ktime_get(), 2000);
+	do {
+		if (pdev->current_state != PCI_D0)
+			pci_set_power_state(pdev, PCI_D0);
+		if (psyche_sdx55m_hw_accessible(pdev, mhi_cntrl))
+			return true;
+		if (pci_channel_offline(pdev) ||
+		    MHI_PM_IN_FATAL_STATE(READ_ONCE(mhi_cntrl->pm_state)))
+			break;
+		usleep_range(2000, 3000);
+	} while (ktime_before(ktime_get(), deadline));
+
+	dev_warn(&pdev->dev,
+		 "SDX55M link did not come back after SBR (link=%d pci=%d)\n",
+		 psyche_pcie2_link_state(), pdev->current_state);
+	return false;
+}
+
 static void mhi_pci_recovery_work(struct work_struct *work)
 {
-	struct mhi_pci_device *mhi_pdev = container_of(work, struct mhi_pci_device,
+	struct mhi_pci_device *mhi_pdev = container_of(to_delayed_work(work),
+						       struct mhi_pci_device,
 						       recovery_work);
 	struct mhi_controller *mhi_cntrl = &mhi_pdev->mhi_cntrl;
 	struct pci_dev *pdev = to_pci_dev(mhi_cntrl->cntrl_dev);
@@ -1724,10 +2034,35 @@ static void mhi_pci_recovery_work(struct work_struct *work)
 		bool live_cfg;
 
 		if (!psyche_sdx55m_wait_hw_accessible(pdev, mhi_cntrl, 20)) {
-			dev_err(&pdev->dev,
-				"SDX55M PCIe link unavailable during recovery; skipping SBR reset\n");
-			psyche_sdx55m_abort_recovery(pdev, mhi_pdev);
-			return;
+			if (mhi_pdev->recovery_retry < MHI_SDX55M_RECOVERY_RETRIES) {
+				mhi_pdev->recovery_retry++;
+				dev_warn(&pdev->dev,
+					"SDX55M PCIe link unavailable during recovery; retry %u/%u in %u ms\n",
+					mhi_pdev->recovery_retry,
+					MHI_SDX55M_RECOVERY_RETRIES,
+					MHI_SDX55M_RECOVERY_DELAY_MS);
+				queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work,
+						   msecs_to_jiffies(MHI_SDX55M_RECOVERY_DELAY_MS));
+				return;
+			}
+			mhi_pdev->recovery_retry = 0;
+			/*
+			 * Polling did not bring the link back.  Tear the stale
+			 * MHI state down and try one secondary bus reset on the
+			 * RC2 root port before declaring the endpoint dead.
+			 */
+			if (test_and_clear_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status)) {
+				mhi_power_down(mhi_cntrl, false);
+				mhi_unprepare_after_power_down(mhi_cntrl);
+			}
+			if (!psyche_sdx55m_sbr_recover(pdev, mhi_cntrl)) {
+				dev_err(&pdev->dev,
+					"SDX55M PCIe link unavailable during recovery; skipping SBR reset\n");
+				psyche_sdx55m_abort_recovery(pdev, mhi_pdev);
+				return;
+			}
+		} else {
+			mhi_pdev->recovery_retry = 0;
 		}
 
 		live_cfg = psyche_pci_live_cfg_intact(pdev);
@@ -1865,7 +2200,7 @@ static void health_check(struct timer_list *t)
 
 	if (!mhi_pci_is_alive(mhi_cntrl)) {
 		dev_err(mhi_cntrl->cntrl_dev, "Device died\n");
-		queue_work(system_long_wq, &mhi_pdev->recovery_work);
+		queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work, 0);
 		return;
 	}
 
@@ -1931,7 +2266,7 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return -ENOMEM;
 
 	mutex_init(&mhi_pdev->sleep_lock);
-	INIT_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
+	INIT_DELAYED_WORK(&mhi_pdev->recovery_work, mhi_pci_recovery_work);
 
 	if (pdev->is_virtfn && info->vf_config)
 		mhi_cntrl_config = info->vf_config;
@@ -2123,7 +2458,7 @@ static bool mhi_pci_teardown(struct pci_dev *pdev, bool shutdown)
 			timer_delete_sync(&mhi_pdev->health_check_timer);
 	}
 	/* A terminal callback may still be running until MHI stops polling. */
-	disable_work_sync(&mhi_pdev->recovery_work);
+	disable_delayed_work_sync(&mhi_pdev->recovery_work);
 
 	/* Recovery may have been cancelled before it could flag unsafe DMA. */
 	hw_ok = !modem || (test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) &&
@@ -2316,7 +2651,7 @@ static void mhi_pci_io_resume(struct pci_dev *pdev)
 
 	dev_err(&pdev->dev, "PCI slot reset done\n");
 
-	queue_work(system_long_wq, &mhi_pdev->recovery_work);
+	queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work, 0);
 }
 
 static const struct pci_error_handlers mhi_pci_err_handler = {
@@ -2405,7 +2740,7 @@ static int mhi_pci_suspend_common(struct device *dev, bool keep_d0)
 	if (pdev->is_physfn)
 		timer_delete(&mhi_pdev->health_check_timer);
 
-	cancel_work_sync(&mhi_pdev->recovery_work);
+	cancel_delayed_work_sync(&mhi_pdev->recovery_work);
 
 	return mhi_pci_suspend_hw(dev, keep_d0, false);
 }
@@ -2439,7 +2774,8 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 		return 0;
 	}
 
-	if (modem && !psyche_sdx55m_wait_hw_accessible(pdev, mhi_cntrl, 20)) {
+	if (modem && !psyche_sdx55m_wait_hw_accessible(pdev, mhi_cntrl, 20) &&
+	    !psyche_sdx55m_resume_retry(pdev, mhi_pdev)) {
 		int alive = -1;
 
 		if (psyche_sdx55m_can_probe(pdev, mhi_cntrl))
@@ -2493,7 +2829,7 @@ err_recovery:
 	 * procedure, trigger the recovery asynchronously to prevent system
 	 * suspend exit delaying.
 	 */
-	queue_work(system_long_wq, &mhi_pdev->recovery_work);
+	queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work, 0);
 	pm_runtime_mark_last_busy(dev);
 
 	return 0;
@@ -2540,7 +2876,7 @@ static int __maybe_unused mhi_pci_suspend(struct device *dev)
 	 */
 	if (pdev->is_physfn)
 		timer_delete_sync(&m->health_check_timer);
-	flush_work(&m->recovery_work);
+	flush_delayed_work(&m->recovery_work);
 
 	guard(mutex)(&m->sleep_lock);
 	if (m->removing || m->sleep_disabled)
@@ -2561,6 +2897,9 @@ static int __maybe_unused mhi_pci_suspend(struct device *dev)
 	if (pdev->is_physfn)
 		timer_delete_sync(&m->health_check_timer);
 	ret = mhi_pci_suspend_hw(dev, keep_d0, use_fast);
+	if (keep_d0 && psyche_is_modem_pci(pdev))
+		dev_info(dev, "psyche-suspend done: ret=%d sleep_mode=%d skip_bus_pm=%d pci_state=%d\n",
+			 ret, m->sleep_mode, pdev->skip_bus_pm, pdev->current_state);
 	if (ret)
 		psyche_sleep_put(m);
 	return ret;
@@ -2609,7 +2948,7 @@ static int __maybe_unused mhi_pci_freeze(struct device *dev)
 	 * the intermediate restore kernel reinitializes MHI device with new
 	 * context.
 	 */
-	flush_work(&mhi_pdev->recovery_work);
+	flush_delayed_work(&mhi_pdev->recovery_work);
 	if (test_bit(MHI_PCI_DEV_DMA_UNSAFE, &mhi_pdev->status))
 		return -EBUSY;
 	mhi_pdev->sleep_mode = PSYCHE_SLEEP_NONE;
@@ -2626,7 +2965,7 @@ static int __maybe_unused mhi_pci_restore(struct device *dev)
 	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
 
 	/* Reinitialize the device */
-	queue_work(system_long_wq, &mhi_pdev->recovery_work);
+	queue_delayed_work(system_long_wq, &mhi_pdev->recovery_work, 0);
 
 	return 0;
 }

@@ -29,7 +29,15 @@ enum psyche_pcie_link_state {
 	PSYCHE_PCIE_LINK_UNKNOWN,
 };
 
+/* Host-only observation. Invalid registers retain the all-ones sentinel. */
+struct psyche_rc2_sample {
+	u16 lnksta;
+	u32 ltssm;
+	bool recovering;
+};
+
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+enum psyche_pcie_link_state psyche_pcie2_sample(struct psyche_rc2_sample *s);
 struct device;
 struct mhi_controller;
 
@@ -74,6 +82,12 @@ static inline void psyche_mhi_fast_query(struct mhi_controller *c,
 static inline enum psyche_pcie_link_state psyche_pcie2_link_state(void)
 {
 	return PSYCHE_PCIE_LINK_UP;
+}
+
+static inline enum psyche_pcie_link_state psyche_pcie2_sample(struct psyche_rc2_sample *s)
+{
+	*s = (struct psyche_rc2_sample) { .lnksta = (u16)-1, .ltssm = (u32)-1 };
+	return psyche_pcie2_link_state();
 }
 
 static inline bool psyche_pcie0_resume_ready(void)

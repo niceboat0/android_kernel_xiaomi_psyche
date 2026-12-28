@@ -1421,19 +1421,29 @@ static void psyche_clear_link_samples(void)
 	psyche_first_down_ns = 0;
 }
 
-static bool psyche_link_down(struct mhi_controller *c)
+static bool psyche_link_checkable(struct mhi_controller *c)
 {
 	lockdep_assert_held(&c->pm_lock);
 	return psyche_is_modem(c) && c->ee == MHI_EE_AMSS &&
 	       (c->pm_state == MHI_PM_M0 || c->pm_state == MHI_PM_M2) &&
-	       !psyche_mhi_fast_is_prepared(c) && !psyche_runtime_fatal_active(c) &&
-	       psyche_pcie2_link_state() == PSYCHE_PCIE_LINK_DOWN;
+	       !psyche_mhi_fast_is_prepared(c) && !psyche_runtime_fatal_active(c);
+}
+
+/* A second DLLLA=0 may still be in Recovery with LT already clear.
+ * Never delay a hard loss just because it occurred after resume. Bound
+ * the extra time from the FIRST down sample, not from each worker run.
+ */
+static bool psyche_defer_recovery_sample(bool recovering, u64 elapsed_ns)
+{
+	return recovering && elapsed_ns < 120ULL * NSEC_PER_MSEC;
 }
 
 static void psyche_link_loss_fn(struct work_struct *work)
 {
 	struct mhi_controller *c;
-	bool fatal = false;
+	struct psyche_rc2_sample sample = {};
+	bool fatal = false, recheck = false;
+	u64 elapsed;
 	int i;
 
 	mutex_lock(&psyche_mhi_poll_lock);
@@ -1443,17 +1453,33 @@ static void psyche_link_loss_fn(struct work_struct *work)
 		return;
 	}
 
-	psyche_clear_link_samples();
+	elapsed = ktime_get_ns() - psyche_first_down_ns;
 	write_lock_irq(&c->pm_lock);
-	if (!MHI_PM_IN_FATAL_STATE(c->pm_state) && psyche_link_down(c))
-		fatal = mhi_tryset_pm_state(c, MHI_PM_LD_ERR_FATAL_DETECT) ==
-			MHI_PM_LD_ERR_FATAL_DETECT;
+	if (psyche_link_checkable(c) &&
+	    psyche_pcie2_sample(&sample) == PSYCHE_PCIE_LINK_DOWN) {
+		/* Don't extend the decision window for outstanding transfers. */
+		recheck = elapsed < PSYCHE_LINK_DOWN_MIN_NS ||
+			  (!atomic_read(&c->pending_pkts) && !atomic_read(&c->dev_wake) &&
+			   psyche_defer_recovery_sample(sample.recovering, elapsed));
+		if (!recheck)
+			fatal = mhi_tryset_pm_state(c, MHI_PM_LD_ERR_FATAL_DETECT) ==
+				MHI_PM_LD_ERR_FATAL_DETECT;
+	}
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
 	/* Drain racing BAR accesses and keep the window closed until unregister. */
 	if (fatal)
 		psyche_set_bar_blocked(c, true);
 #endif
 	write_unlock_irq(&c->pm_lock);
+	if (recheck) {
+		dev_info_ratelimited(&c->mhi_dev->dev,
+			"RC2 defer: us=%llu lnksta=%#x ltssm=%#x\n",
+			div_u64(elapsed, NSEC_PER_USEC), sample.lnksta, sample.ltssm);
+		schedule_delayed_work(&psyche_er_poll_work, msecs_to_jiffies(10));
+		mutex_unlock(&psyche_mhi_poll_lock);
+		return;
+	}
+	psyche_clear_link_samples();
 	if (!fatal) {
 		schedule_delayed_work(&psyche_er_poll_work, 1);
 		mutex_unlock(&psyche_mhi_poll_lock);
@@ -1474,7 +1500,8 @@ static void psyche_link_loss_fn(struct work_struct *work)
 	}
 	wake_up_all(&c->state_event);
 	dev_err(&c->mhi_dev->dev,
-		"SDX55M PCIe2 link lost (DLLLA=0); initiating non-graceful teardown\n");
+		"SDX55M PCIe2 link lost (DLLLA=0); initiating non-graceful teardown; us=%llu lnksta=%#x ltssm=%#x\n",
+		div_u64(elapsed, NSEC_PER_USEC), sample.lnksta, sample.ltssm);
 	c->status_cb(c, MHI_CB_FATAL_ERROR);
 }
 
@@ -1485,7 +1512,9 @@ static void psyche_mhi_er_poll_fn(struct work_struct *work)
 	struct mhi_controller *mhi_cntrl;
 	enum mhi_ee_type cur_ee, hw_ee = MHI_EE_MAX;
 	enum mhi_pm_state cur_pm;
-	bool active = false, polled_ee = false, down;
+	struct psyche_rc2_sample sample;
+	enum psyche_pcie_link_state link = PSYCHE_PCIE_LINK_UNKNOWN;
+	bool active = false, polled_ee = false;
 	int i;
 
 	mutex_lock(&psyche_mhi_poll_lock);
@@ -1500,13 +1529,18 @@ static void psyche_mhi_er_poll_fn(struct work_struct *work)
 	}
 
 	read_lock_irq(&mhi_cntrl->pm_lock);
-	down = psyche_link_down(mhi_cntrl);
+	if (psyche_link_checkable(mhi_cntrl))
+		link = psyche_pcie2_sample(&sample);
 	read_unlock_irq(&mhi_cntrl->pm_lock);
-	if (down) {
+	if (link == PSYCHE_PCIE_LINK_DOWN) {
 		u64 now = ktime_get_ns();
 
-		if (!psyche_down_cnt)
+		if (!psyche_down_cnt) {
 			psyche_first_down_ns = now;
+			dev_warn_ratelimited(&mhi_cntrl->mhi_dev->dev,
+				"RC2 down: lnksta=%#x ltssm=%#x pm=%#x\n",
+				sample.lnksta, sample.ltssm, READ_ONCE(mhi_cntrl->pm_state));
+		}
 		psyche_down_cnt++;
 		if (psyche_down_cnt >= 2 &&
 		    now - psyche_first_down_ns >= PSYCHE_LINK_DOWN_MIN_NS) {
@@ -1519,6 +1553,11 @@ static void psyche_mhi_er_poll_fn(struct work_struct *work)
 		mutex_unlock(&psyche_mhi_poll_lock);
 		return;
 	}
+	if (psyche_down_cnt && link == PSYCHE_PCIE_LINK_UP)
+		dev_info_ratelimited(&mhi_cntrl->mhi_dev->dev,
+			"RC2 up again: samples=%u us=%llu lnksta=%#x\n",
+			psyche_down_cnt, div_u64(ktime_get_ns() - psyche_first_down_ns,
+						 NSEC_PER_USEC), sample.lnksta);
 	psyche_clear_link_samples();
 
 	for (i = 0; i < mhi_cntrl->total_ev_rings; i++) {
