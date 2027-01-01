@@ -311,6 +311,12 @@ struct qcom_pcie {
 	bool wake_irq_armed;
 	bool use_pm_opp;
 	bool mission_quiesced;
+	/* Ordinary SDX55M M3 system sleep, separate from FAST/DRV ownership. */
+	bool rc2_default_off;
+	bool rc2_default_msi_off;
+	struct pci_bus *rc2_default_bus;
+	struct pci_ops *rc2_default_root_ops, *rc2_default_child_ops;
+	struct pci_saved_state *rc2_default_root_state;
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
 	struct delayed_work rc2_l0_put_work;
 	atomic_t rc2_resume_held;
@@ -3338,40 +3344,44 @@ out:
 	return ret;
 }
 
-static void psyche_drv_timer_load(void __iomem *parf, u32 val)
-{
-	u32 base = val & ~BIT(31);
+/*
+ * Match stock msm_pcie_l1ss_timeout_enable(): fixed 0x1d4c00 reload pulse
+ * (0x80000000 -> 0x801d4c00 -> 0x1d4c00) followed by DEBUG |= BIT(0).
+ * Stock never writes back the saved timer value.
+ */
+#define PSYCHE_L1SS_TMR_BASE	0x001d4c00u
 
-	/* Match Kona L1SS_TMR BIT(31) load pulse so stale ADSP timeout clears. */
+static void psyche_drv_timer_load(void __iomem *parf)
+{
 	writel(BIT(31), parf + PSYCHE_PARF_TIMER);
 	readl(parf + PSYCHE_PARF_TIMER);
 	usleep_range(3, 4);
-	if (base) {
-		writel(BIT(31) | base, parf + PSYCHE_PARF_TIMER);
-		readl(parf + PSYCHE_PARF_TIMER);
-		usleep_range(1, 2);
-	}
-	writel(base, parf + PSYCHE_PARF_TIMER);
+	writel(BIT(31) | PSYCHE_L1SS_TMR_BASE, parf + PSYCHE_PARF_TIMER);
+	readl(parf + PSYCHE_PARF_TIMER);
+	usleep_range(1, 2);
+	writel(PSYCHE_L1SS_TMR_BASE, parf + PSYCHE_PARF_TIMER);
 	readl(parf + PSYCHE_PARF_TIMER);
 }
 
+/* Stock msm_pcie_l1ss_timeout_disable(): DEBUG &= ~BIT(0), TIMER = 0. */
 static int psyche_drv_timer_prepare(struct psyche_drv_rc *rc,
 				    struct qcom_pcie *pcie)
 {
 	void __iomem *parf = pcie->parf;
 
-	rc->debug = readl(parf + PSYCHE_PARF_DEBUG);
-	rc->timer = readl(parf + PSYCHE_PARF_TIMER);
-	if (rc->debug == U32_MAX || rc->timer == U32_MAX)
+	if (readl(parf + PSYCHE_PARF_DEBUG) == U32_MAX ||
+	    readl(parf + PSYCHE_PARF_TIMER) == U32_MAX)
 		return -EIO;
-	rc->timer_saved = true;
-	writel(rc->debug & ~BIT(0), parf + PSYCHE_PARF_DEBUG);
+	writel(readl(parf + PSYCHE_PARF_DEBUG) & ~BIT(0),
+	       parf + PSYCHE_PARF_DEBUG);
 	readl(parf + PSYCHE_PARF_DEBUG);
 	writel(0, parf + PSYCHE_PARF_TIMER);
 	readl(parf + PSYCHE_PARF_TIMER);
+	rc->timer_saved = true;
 	return 0;
 }
 
+/* Stock msm_pcie_l1ss_timeout_enable(). */
 static void psyche_drv_timer_restore(struct psyche_drv_rc *rc,
 				     struct qcom_pcie *pcie)
 {
@@ -3380,8 +3390,9 @@ static void psyche_drv_timer_restore(struct psyche_drv_rc *rc,
 	if (!rc->timer_saved)
 		return;
 	rc->timer_saved = false;
-	psyche_drv_timer_load(parf, rc->timer);
-	writel(rc->debug, parf + PSYCHE_PARF_DEBUG);
+	psyche_drv_timer_load(parf);
+	writel(readl(parf + PSYCHE_PARF_DEBUG) | BIT(0),
+	       parf + PSYCHE_PARF_DEBUG);
 	readl(parf + PSYCHE_PARF_DEBUG);
 }
 
@@ -4105,28 +4116,26 @@ static int psyche_pcie2_l0_acquire_timeout(u32 *before, u32 *after,
 			goto restore;
 	}
 
+	/*
+	 * Stock msm_pcie_prevent_l1() polls PARF_LTSSM for up to 1000 x
+	 * usleep_range(100, 105) (~102 ms) while holding REQ_NOT_ENTR_L1.
+	 * It does not abort on a transient DLLLA=0 during Recovery; an L1
+	 * exit can assert LT while the data link is still settling.
+	 */
 	start = ktime_get();
 	do {
 		*after = readl(pcie->parf + PARF_LTSSM) & 0x3f;
 		*wait_us = ktime_us_delta(ktime_get(), start);
-		if (!dw_pcie_link_up(pcie->pci)) {
-			ret = -ENOLINK;
-			goto failed;
-		}
 		if (*after == 0x11) {
 			l0_users++;
 			return 0;
 		}
 		if (*wait_us >= timeout_us)
 			break;
-		if (*wait_us < 2000)
-			usleep_range(50, 100);
-		else
-			usleep_range(200, 500);
+		usleep_range(100, 105);
 	} while (true);
 
 	ret = -ETIMEDOUT;
-failed:
 	if (l0_users)
 		return ret;
 restore:
@@ -4797,6 +4806,8 @@ static void psyche_host_release(void *data)
 	struct qcom_pcie *pcie = data;
 
 	debugfs_remove_recursive(pcie->debugfs);
+	kfree(pcie->rc2_default_root_state);
+	pcie->rc2_default_root_state = NULL;
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
 	psyche_rc2_l0_drain(pcie);
 	guard(mutex)(&psyche_l0_lock);
@@ -4837,6 +4848,220 @@ static void psyche_host_init(struct qcom_pcie *pcie)
 	}
 }
 
+
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+/* The ordinary-M3 owner calls this before D3hot and after PCI restore. */
+int psyche_pcie2_l1ss_timeout(bool enable)
+{
+	struct qcom_pcie *pcie;
+	void __iomem *parf;
+	u32 debug;
+
+	guard(mutex)(&psyche_host_lock);
+	pcie = READ_ONCE(psyche_pcie2);
+	if (!pcie || !psyche_mmio_ok(pcie) || pcie->mission_quiesced)
+		return -ENODEV;
+	parf = pcie->parf;
+	debug = readl(parf + PSYCHE_PARF_DEBUG);
+	if (debug == U32_MAX)
+		return -EIO;
+	if (!enable) {
+		writel(debug & ~BIT(0), parf + PSYCHE_PARF_DEBUG);
+		readl(parf + PSYCHE_PARF_DEBUG);
+		writel(0, parf + PSYCHE_PARF_TIMER);
+		readl(parf + PSYCHE_PARF_TIMER);
+		return 0;
+	}
+	/* MIUI msm_pcie_l1ss_timeout_enable, including both load delays. */
+	writel(BIT(31), parf + PSYCHE_PARF_TIMER);
+	readl(parf + PSYCHE_PARF_TIMER);
+	usleep_range(3, 4);
+	writel(0x801d4c00, parf + PSYCHE_PARF_TIMER);
+	readl(parf + PSYCHE_PARF_TIMER);
+	usleep_range(1, 2);
+	writel(0x001d4c00, parf + PSYCHE_PARF_TIMER);
+	readl(parf + PSYCHE_PARF_TIMER);
+	writel(debug | BIT(0), parf + PSYCHE_PARF_DEBUG);
+	readl(parf + PSYCHE_PARF_DEBUG);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(psyche_pcie2_l1ss_timeout);
+
+static void psyche_rc2_default_unblock(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+
+	psyche_wifi_quiet(pci, false);
+	pci_bus_set_ops(pci->pp.bridge->bus, pcie->rc2_default_root_ops);
+	pci_bus_set_ops(pcie->rc2_default_bus, pcie->rc2_default_child_ops);
+	pcie->rc2_default_bus = NULL;
+	kfree(pcie->rc2_default_root_state);
+	pcie->rc2_default_root_state = NULL;
+	if (pcie->rc2_default_msi_off) {
+		pcie->rc2_default_msi_off = false;
+		psyche_wifi_msi(&pci->pp, true);
+	}
+}
+
+/* Endpoint M3 was acknowledged before the endpoint entered D3hot.
+ * Do not read MHI BARs here. Only inspect its frozen software state.
+ */
+static int psyche_rc2_default_resume(struct qcom_pcie *pcie);
+
+static int psyche_rc2_default_suspend(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+	struct pci_dev *rp, *ep;
+	struct device *mhi = NULL;
+	struct mhi_controller *c;
+	struct psyche_fast_contract fc;
+	u16 pm, cmd;
+	u32 control, status;
+	int ret = 0;
+
+	if (pcie != READ_ONCE(psyche_pcie2) ||
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return 0;
+	rp = pci_get_slot(pci->pp.bridge->bus, PCI_DEVFN(0, 0));
+	ep = rp && rp->subordinate ?
+		pci_get_slot(rp->subordinate, PCI_DEVFN(0, 0)) : NULL;
+	if (!ep || ep->vendor != PCI_VENDOR_ID_QCOM || ep->device != 0x0306 ||
+	    strcmp(pci_name(ep), "0002:01:00.0") ||
+	    ep->current_state != PCI_D3hot)
+		goto out;
+	/* D3hot on this hierarchy must either enter L2 or abort cleanly. */
+	ret = -EBUSY;
+	if (!list_is_singular(&ep->bus->devices) || !ep->state_saved ||
+	    !ep->dev.power.is_noirq_suspended || !rp->dev.power.is_noirq_suspended ||
+	    !ep->pm_cap || pm_wakeup_pending() || !psyche_mmio_ok(pcie) ||
+	    pci_read_config_word(ep, ep->pm_cap + PCI_PM_CTRL, &pm) ||
+	    pm == U16_MAX || (pm & PCI_PM_CTRL_STATE_MASK) != PCI_D3hot ||
+	    pci_read_config_word(ep, PCI_COMMAND, &cmd) || cmd == U16_MAX ||
+	    (cmd & PCI_COMMAND_MASTER))
+		goto out;
+	mhi = device_find_child(&ep->dev, NULL, psyche_match_mhi_cntrl);
+	if (!mhi)
+		goto out;
+	c = container_of(mhi, struct mhi_device, dev)->mhi_cntrl;
+	psyche_mhi_fast_query(c, &fc);
+	if (fc.fast_active || READ_ONCE(c->dev_state) != MHI_STATE_M3)
+		goto out;
+	if (pcie->rc2_default_bus || pcie->rc2_default_root_state)
+		goto out;
+	ret = pci_save_state(rp);
+	if (ret)
+		goto out;
+	pcie->rc2_default_root_state = pci_store_saved_state(rp);
+	if (!pcie->rc2_default_root_state) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	psyche_wifi_msi(&pci->pp, false);
+	pcie->rc2_default_msi_off = true;
+	pcie->rc2_default_bus = ep->bus;
+	pcie->rc2_default_child_ops = pci_bus_set_ops(ep->bus, &psyche_offline_ops);
+	pcie->rc2_default_root_ops = pci_bus_set_ops(rp->bus, &psyche_offline_ops);
+	psyche_wifi_quiet(pci, true);
+	control = readl(pci->elbi_base + ELBI_SYS_CTRL);
+	writel(control | ELBI_PME_TURN_OFF, pci->elbi_base + ELBI_SYS_CTRL);
+	ret = readl_poll_timeout(pcie->parf + PARF_PM_STTS, status,
+				status != U32_MAX && (status & PM_ENTER_L23), 1000, 100000);
+	if (ret) {
+		writel(control, pci->elbi_base + ELBI_SYS_CTRL);
+		readl(pci->elbi_base + ELBI_SYS_CTRL);
+		/* A timeout can race a late L2 acknowledgment. Only reopen
+		 * a verified live link. Otherwise finish the cycle and train
+		 * it back here because a failing callback has no resume pair.
+		 */
+		if (dw_pcie_link_up(pci) &&
+		    !(readl(pcie->parf + PARF_PM_STTS) & PM_ENTER_L23)) {
+			psyche_rc2_default_unblock(pcie);
+		} else {
+			qcom_pcie_host_deinit(&pci->pp);
+			pcie->suspended = true;
+			pcie->rc2_default_off = true;
+			ret = psyche_rc2_default_resume(pcie);
+			if (ret)
+				goto out;
+		}
+		ret = -EBUSY;
+		goto out;
+	}
+	/* Once L2 was acknowledged, complete the host-off transition.
+	 * A pending wake will then take the paired resume_noirq path.
+	 */
+	qcom_pcie_host_deinit(&pci->pp);
+	pcie->suspended = true;
+	pcie->rc2_default_off = true;
+	dev_info(pci->dev, "RC2 ordinary M3: D3hot and L2, host powered off\n");
+	ret = 1;
+out:
+	put_device(mhi);
+	pci_dev_put(ep);
+	pci_dev_put(rp);
+	return ret;
+}
+
+static int psyche_rc2_default_resume(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+	struct pci_dev *rp;
+	u32 id;
+	int ret;
+
+	ret = qcom_pcie_host_init(&pci->pp);
+	if (ret)
+		return ret;
+	pcie->suspended = false;
+	/* Actual bus config ops stay offline and parent MSI stays disabled.
+	 * Permit DBI writes so setup_rc can replay iATU and MSI controller state.
+	 */
+	psyche_wifi_quiet(pci, false);
+	ret = dw_pcie_setup_rc(&pci->pp);
+	if (!ret)
+		ret = dw_pcie_start_link(pci);
+	if (!ret)
+		ret = dw_pcie_wait_for_link(pci);
+	if (!ret && !dw_pcie_link_up(pci))
+		ret = -ENOLINK;
+	if (ret)
+		goto failed;
+	/* Restore only root access for the private root snapshot. */
+	pci_bus_set_ops(pci->pp.bridge->bus, pcie->rc2_default_root_ops);
+	rp = pci_get_slot(pci->pp.bridge->bus, PCI_DEVFN(0, 0));
+	if (!rp) {
+		ret = -ENODEV;
+		goto block_root;
+	}
+	ret = pci_load_saved_state(rp, pcie->rc2_default_root_state);
+	if (!ret) {
+		pci_restore_state(rp);
+		if (pci_read_config_dword(rp, PCI_VENDOR_ID, &id) ||
+		    id != ((u32)rp->device << 16 | rp->vendor) || !dw_pcie_link_up(pci))
+			ret = -EIO;
+	}
+	pci_dev_put(rp);
+	if (ret)
+		goto block_root;
+	psyche_rc2_default_unblock(pcie);
+	pcie->rc2_default_off = false;
+	dev_info(pci->dev, "RC2 ordinary M3: link retrained and root config restored\n");
+	return 0;
+block_root:
+	pci_bus_set_ops(pci->pp.bridge->bus, &psyche_offline_ops);
+failed:
+	/* Balance resources acquired by this attempt, leaving PERST asserted. */
+	if (!pcie->suspended) {
+		qcom_pcie_host_deinit(&pci->pp);
+		pcie->suspended = true;
+	}
+	/* Keep endpoint config and parent MSI blocked after a failed train. */
+	psyche_wifi_quiet(pci, true);
+	dev_err(pci->dev, "RC2 ordinary M3 resume failed: %d, config isolated\n", ret);
+	return ret;
+}
+#endif
+
 static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct pci_host_bridge *bridge;
@@ -4869,6 +5094,12 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		dev_dbg(dev, "WAKE# asserted during suspend_noirq\n");
 		return -EBUSY;
 	}
+
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	ret = psyche_rc2_default_suspend(pcie);
+	if (ret)
+		return ret > 0 ? 0 : ret;
+#endif
 
 	/*
 	 * Set minimum bandwidth required to keep data path functional during
@@ -4964,80 +5195,6 @@ static void psyche_rc2_wait_resume(struct qcom_pcie *pcie)
 		psyche_drv_is_scaled(pcie));
 }
 
-/*
- * Bounded recovery window after the first L0 acquire timed out.  Keep
- * REQ_NOT_ENTR_L1 asserted so the controller does not slip into L1 while
- * the link is still in Recovery, and sample LTSSM until it reaches L0 or
- * the window expires.  Returns 0 when L0 was reached and the L0 reference
- * was taken, or a negative error code otherwise.
- */
-static int psyche_rc2_guard_retry(struct qcom_pcie *pcie, u32 *after)
-{
-	struct device *dev = pcie->pci->dev;
-	void __iomem *pm;
-	ktime_t start;
-	s64 elapsed = 0;
-	u32 state = U32_MAX;
-	u64 seen = 0;
-	unsigned int changes = 0;
-
-	if (!pcie->parf)
-		return -EIO;
-	pm = pcie->parf + PARF_PM_CTRL;
-
-	guard(mutex)(&psyche_l0_lock);
-	guard(mutex)(&psyche_host_lock);
-	if (pcie != READ_ONCE(psyche_pcie2) || !psyche_mmio_ok(pcie) ||
-	    READ_ONCE(pcie->mission_quiesced))
-		return -ENODEV;
-	if (l0_users)
-		return -EBUSY;
-
-	/* Re-assert the L0 veto, it may have been dropped by the failed path. */
-	writel(readl(pm) | REQ_NOT_ENTR_L1, pm);
-	if (!(readl(pm) & REQ_NOT_ENTR_L1))
-		return -EIO;
-
-	start = ktime_get();
-	do {
-		state = readl(pcie->parf + PARF_LTSSM) & 0x3f;
-		if (state != *after) {
-			changes++;
-			*after = state;
-		}
-		seen |= 1ull << (state & 0x3f);
-		if (!dw_pcie_link_up(pcie->pci)) {
-			elapsed = ktime_us_delta(ktime_get(), start);
-			dev_warn_ratelimited(dev,
-				"RC2 guard retry: link down ltssm=%#x seen=%#llx changes=%u us=%lld\n",
-				state, seen, changes, elapsed);
-			if (!psyche_l0_ready(pcie))
-				WRITE_ONCE(l0_restore_pending, true);
-			return -ENOLINK;
-		}
-		if (state == 0x11) {
-			l0_users++;
-			return 0;
-		}
-		usleep_range(200, 500);
-		elapsed = ktime_us_delta(ktime_get(), start);
-	} while (elapsed < 120000);
-
-	dev_warn_ratelimited(dev,
-		"RC2 guard retry exhausted: ltssm=%#x seen=%#llx changes=%u us=%lld\n",
-		state, seen, changes, elapsed);
-	/*
-	 * The retry loop re-asserted REQ_NOT_ENTR_L1 after the failed acquire
-	 * had already restored saved_req.  Put the saved value back before
-	 * returning so the next acquire does not mistake the veto bit for
-	 * the saved state.  If the restore cannot be trusted, leave the
-	 * pending flag so the normal restore path runs later.
-	 */
-	if (!psyche_l0_ready(pcie) || !psyche_l0_restore(pcie))
-		WRITE_ONCE(l0_restore_pending, true);
-	return -ETIMEDOUT;
-}
-
 /* Cover the gap from RC resume_noirq through endpoint config restore and
  * MHI resume, even with no DRV transfer or Gen1 scaling. Only the host
  * is sampled here; never try to bring up an inaccessible endpoint by force.
@@ -5063,7 +5220,7 @@ static int psyche_rc2_resume_guard(struct qcom_pcie *pcie)
 	}
 
 	ret = psyche_pcie2_l0_acquire_timeout(&before, &after, &wait_us,
-					     scaled ? 100000 : 20000);
+					     102000);
 	if (ret) {
 		u32 pm_ctrl = pcie->parf ?
 			readl(pcie->parf + PARF_PM_CTRL) : U32_MAX;
@@ -5071,28 +5228,14 @@ static int psyche_rc2_resume_guard(struct qcom_pcie *pcie)
 			readl(pcie->parf + PSYCHE_PARF_TIMER) : U32_MAX;
 		u32 parf_debug = pcie->parf ?
 			readl(pcie->parf + PSYCHE_PARF_DEBUG) : U32_MAX;
-		int rret;
 
 		dev_warn_ratelimited(dev,
 			"RC2 guard failed: ret=%d ltssm=%#x->%#x us=%u scaled=%d pm_ctrl=%#x saved_req=%#x pending=%d timer=%#x debug=%#x lnksta=%#x\n",
 			ret, before, after, wait_us, scaled, pm_ctrl, saved_req,
 			l0_restore_pending, parf_timer, parf_debug, sample.lnksta);
 
-		/*
-		 * A single 20 ms sample cannot tell a transient Recovery
-		 * handshake from a dead endpoint.  Give the link a bounded
-		 * recovery window with REQ_NOT_ENTR_L1 held, and record the
-		 * LTSSM states seen.  The normal abort path still runs when
-		 * the window expires.
-		 */
-		rret = psyche_rc2_guard_retry(pcie, &after);
-		dev_warn_ratelimited(dev,
-			"RC2 guard retry: ret=%d ltssm=%#x\n", rret, after);
-		if (rret)
-			goto abort;
-		goto held;
+		goto abort;
 	}
-held:
 	atomic_set(&pcie->rc2_resume_held, 1);
 	if (scaled) {
 		ret = psyche_drv_unscale_pcie(pcie);
@@ -5122,6 +5265,19 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 	pcie = dev_get_drvdata(dev);
 	if (!pcie)
 		return 0;
+
+#if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+	if (pcie->rc2_default_off) {
+		int attempt;
+
+		for (attempt = 0; attempt < 2; attempt++) {
+			ret = psyche_rc2_default_resume(pcie);
+			if (!ret)
+				return 0;
+		}
+		return ret;
+	}
+#endif
 
 	if (pcie == READ_ONCE(psyche_pcie2) && pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
 		bool active, gated, unowned;

@@ -37,6 +37,7 @@ struct psyche_rc2_sample {
 };
 
 #if IS_BUILTIN(CONFIG_MHI_BUS) && IS_BUILTIN(CONFIG_PCIE_QCOM)
+int psyche_pcie2_l1ss_timeout(bool enable);
 enum psyche_pcie_link_state psyche_pcie2_sample(struct psyche_rc2_sample *s);
 struct device;
 struct mhi_controller;
@@ -63,6 +64,11 @@ bool psyche_mission_registered(void);
 int psyche_mission_link(struct device *dev);
 void psyche_mission_quiesce(struct device *dev);
 #else
+static inline int psyche_pcie2_l1ss_timeout(bool enable)
+{
+	return -EOPNOTSUPP;
+}
+
 struct mhi_controller;
 
 struct psyche_fast_contract {

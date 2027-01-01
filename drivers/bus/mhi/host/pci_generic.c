@@ -1435,6 +1435,11 @@ enum mhi_pci_device_status {
 struct mhi_pci_device {
 	struct mhi_controller mhi_cntrl;
 	struct pci_saved_state *pci_state;
+	struct pci_saved_state *sleep_pci_state;
+	struct pci_saved_state *sleep_root_state;
+	bool default_pci_disabled;
+	bool default_config_restored;
+	bool default_timer_paused;
 	struct delayed_work recovery_work;
 	struct timer_list health_check_timer;
 	unsigned long status;
@@ -2242,6 +2247,8 @@ err_get_chdb:
 	return ret;
 }
 
+static void psyche_default_snapshot_free(void *data);
+
 static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	const struct mhi_pci_dev_info *info = (struct mhi_pci_dev_info *) id->driver_data;
@@ -2373,6 +2380,12 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return err;
 
 	pci_set_drvdata(pdev, mhi_pdev);
+	if (psyche_is_sdx55m(pdev)) {
+		err = devm_add_action_or_reset(&pdev->dev, psyche_default_snapshot_free,
+					       mhi_pdev);
+		if (err)
+			return err;
+	}
 
 	/* Have stored pci confspace at hand for restore in sudden PCI error.
 	 * cache the state locally and discard the PCI core one.
@@ -2664,6 +2677,167 @@ static const struct pci_error_handlers mhi_pci_err_handler = {
 
 static int mhi_pci_runtime_resume(struct device *dev);
 
+
+static void psyche_default_snapshot_free(void *data)
+{
+	struct mhi_pci_device *m = data;
+
+	kfree(m->sleep_pci_state);
+	m->sleep_pci_state = NULL;
+	kfree(m->sleep_root_state);
+	m->sleep_root_state = NULL;
+}
+
+/* RC resume_noirq has already retrained the link and restored the root port.
+ * Also used if suspend aborted before the host entered L2.
+ */
+static int psyche_default_config_restore(struct pci_dev *pdev,
+					 struct mhi_pci_device *m)
+{
+	struct pci_dev *rp = pci_upstream_bridge(pdev);
+	u32 id;
+	int ret;
+
+	if (!m->sleep_pci_state || m->default_config_restored)
+		return 0;
+	if (psyche_pcie2_link_state() != PSYCHE_PCIE_LINK_UP ||
+	    pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) ||
+	    id != ((u32)pdev->device << 16 | pdev->vendor))
+		return -ENOLINK;
+	ret = pci_set_power_state(pdev, PCI_D0);
+	if (ret)
+		return ret;
+	/* D0 updates the paired ASPM saved buffers. Reload both private
+	 * snapshots after that update, as in the mission L2 cycle.
+	 */
+	if (!rp || !m->sleep_root_state)
+		return -EINVAL;
+	ret = pci_load_saved_state(rp, m->sleep_root_state);
+	if (ret)
+		return ret;
+	pci_restore_state(rp);
+	ret = pci_load_saved_state(pdev, m->sleep_pci_state);
+	if (ret)
+		return ret;
+	pci_restore_state(pdev);
+	if (!psyche_pci_live_cfg_intact(pdev))
+		return -EIO;
+	m->default_config_restored = true;
+	return 0;
+}
+
+static int psyche_default_prepare_pci(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct pci_dev *rp = pci_upstream_bridge(pdev);
+	struct mhi_pci_device *mhi_pdev = dev_get_drvdata(dev);
+	int err;
+
+	if (!rp)
+		return -ENODEV;
+	/* Ordinary MIUI suspend: timer off, clear master, private PCI
+	 * snapshot, disable device, D3hot. RC2 noirq then enters L2.
+	 */
+	if (mhi_pdev->sleep_pci_state)
+		return -EBUSY;
+	err = psyche_pcie2_l1ss_timeout(false);
+	if (err)
+		goto rollback;
+	mhi_pdev->default_timer_paused = true;
+	err = pci_save_state(rp);
+	if (err)
+		goto rollback;
+	mhi_pdev->sleep_root_state = pci_store_saved_state(rp);
+	if (!mhi_pdev->sleep_root_state) {
+		err = -ENOMEM;
+		goto rollback;
+	}
+	pci_clear_master(pdev);
+	err = pci_save_state(pdev);
+	if (err)
+		goto rollback;
+	mhi_pdev->sleep_pci_state = pci_store_saved_state(pdev);
+	if (!mhi_pdev->sleep_pci_state) {
+		err = -ENOMEM;
+		goto rollback;
+	}
+	mhi_pdev->default_config_restored = false;
+	pci_disable_device(pdev);
+	mhi_pdev->default_pci_disabled = true;
+	err = pci_set_power_state(pdev, PCI_D3hot);
+	if (err || pdev->current_state != PCI_D3hot) {
+		err = err ?: -EIO;
+		goto rollback;
+	}
+	dev_info(dev, "SDX55M ordinary M3: PCI snapshot saved, endpoint D3hot\n");
+	return 0;
+rollback:
+	if (mhi_pdev->sleep_pci_state) {
+		int restore_err = psyche_default_config_restore(pdev, mhi_pdev);
+
+		if (restore_err) {
+			dev_err(dev, "SDX55M ordinary PCI rollback failed: %d\n", restore_err);
+			return err;
+		}
+	}
+	if (mhi_pdev->default_pci_disabled) {
+		int enable_err = pci_enable_device(pdev);
+
+		if (enable_err)
+			return enable_err;
+		mhi_pdev->default_pci_disabled = false;
+	}
+	pci_load_saved_state(pdev, NULL);
+	pci_set_master(pdev);
+	if (mhi_pdev->default_timer_paused) {
+		psyche_pcie2_l1ss_timeout(true);
+		mhi_pdev->default_timer_paused = false;
+	}
+	psyche_default_snapshot_free(mhi_pdev);
+	return err;
+}
+
+static int psyche_default_suspend_noirq(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct mhi_pci_device *m = dev_get_drvdata(dev);
+	struct pci_dev *rp = pci_upstream_bridge(pdev);
+	int ret;
+
+	if (!psyche_is_sdx55m(pdev) || !m->sleep_disabled ||
+	    m->sleep_mode != PSYCHE_SLEEP_HW_M3 ||
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)
+		return 0;
+	if (m->sleep_pci_state)
+		return -EBUSY;
+	ret = psyche_default_prepare_pci(dev);
+	if (ret)
+		return ret;
+	/* Endpoint is deliberately D3hot. The host owns physical L2/off,
+	 * and our resume_noirq owns the private PCI snapshot.
+	 */
+	if (pdev->current_state != PCI_D3hot || !rp ||
+	    READ_ONCE(m->mhi_cntrl.dev_state) != MHI_STATE_M3)
+		return -EBUSY;
+	pdev->skip_bus_pm = true;
+	rp->skip_bus_pm = true;
+	return 0;
+}
+
+static int psyche_default_resume_noirq(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct mhi_pci_device *m = dev_get_drvdata(dev);
+	int ret;
+
+	if (!psyche_is_sdx55m(pdev) || !m->sleep_pci_state)
+		return 0;
+	ret = psyche_default_config_restore(pdev, m);
+	if (ret)
+		dev_err(dev, "SDX55M ordinary M3 PCI restore failed: %d\n", ret);
+	return ret;
+}
+
 static int mhi_pci_suspend_hw(struct device *dev, bool keep_d0, bool use_fast)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
@@ -2707,6 +2881,16 @@ static int mhi_pci_suspend_hw(struct device *dev, bool keep_d0, bool use_fast)
 			mod_timer(&mhi_pdev->health_check_timer,
 				  jiffies + HEALTH_CHECK_PERIOD);
 		return -EBUSY;
+	}
+
+
+	if (keep_d0 && !use_fast && psyche_is_sdx55m(pdev)) {
+		/* Until noirq takes the private PCI snapshot, no PCI enable
+		 * reference has been dropped. Cover early suspend aborts too.
+		 */
+		set_bit(MHI_PCI_DEV_KEEP_D0, &mhi_pdev->status);
+		pdev->skip_bus_pm = true;
+		return 0; /* PCI transition belongs to suspend_noirq. */
 	}
 
 	/*
@@ -2774,6 +2958,30 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 		return 0;
 	}
 
+	if (mhi_pdev->sleep_pci_state) {
+		err = psyche_default_config_restore(pdev, mhi_pdev);
+		if (err)
+			goto default_failed;
+		if (mhi_pdev->default_pci_disabled) {
+			err = pci_enable_device(pdev);
+			if (err)
+				goto default_failed;
+			mhi_pdev->default_pci_disabled = false;
+		}
+		pci_set_master(pdev);
+		if (mhi_pdev->default_timer_paused) {
+			err = psyche_pcie2_l1ss_timeout(true);
+			if (err)
+				goto default_failed;
+			mhi_pdev->default_timer_paused = false;
+		}
+		psyche_default_snapshot_free(mhi_pdev);
+		clear_bit(MHI_PCI_DEV_KEEP_D0, &mhi_pdev->status);
+		mhi_pdev->default_config_restored = false;
+		dev_info(dev, "SDX55M ordinary M3: PCI D0 restored, resuming MHI\n");
+		goto resume_mhi;
+	}
+
 	if (modem && !psyche_sdx55m_wait_hw_accessible(pdev, mhi_cntrl, 20) &&
 	    !psyche_sdx55m_resume_retry(pdev, mhi_pdev)) {
 		int alive = -1;
@@ -2800,6 +3008,7 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 		pci_wake_from_d3(pdev, false);
 	}
 
+resume_mhi:
 	if (!test_bit(MHI_PCI_DEV_STARTED, &mhi_pdev->status) ||
 			mhi_cntrl->ee != MHI_EE_AMSS)
 		return 0; /* Nothing to do at MHI level */
@@ -2822,6 +3031,15 @@ static int __maybe_unused mhi_pci_runtime_resume(struct device *dev)
 	pm_runtime_mark_last_busy(dev);
 
 	return 0;
+
+default_failed:
+	/* The isolated RC owns re-training. Do not run generic SBR against
+	 * offline config ops or replay a stale snapshot in a later cycle.
+	 */
+	set_bit(MHI_PCI_DEV_SUSPENDED, &mhi_pdev->status);
+	mhi_pdev->sleep_mode = sleep_mode;
+	dev_err(dev, "SDX55M ordinary M3 restore incomplete: %d\n", err);
+	return err;
 
 err_recovery:
 	/* Do not fail to not mess up our PCI device state, the device likely
@@ -2879,7 +3097,7 @@ static int __maybe_unused mhi_pci_suspend(struct device *dev)
 	flush_delayed_work(&m->recovery_work);
 
 	guard(mutex)(&m->sleep_lock);
-	if (m->removing || m->sleep_disabled)
+	if (m->removing || m->sleep_disabled || m->sleep_pci_state)
 		return -EBUSY;
 	pm_runtime_disable(dev);
 	m->sleep_disabled = true;
@@ -2921,7 +3139,7 @@ static int __maybe_unused mhi_pci_resume(struct device *dev)
 	if (!m->sleep_disabled || m->defer_m0_pending || m->removing)
 		return 0;
 
-	if (m->defer_m0 && m->sleep_mode != PSYCHE_SLEEP_FAST &&
+	if (m->defer_m0 && !m->sleep_pci_state && m->sleep_mode != PSYCHE_SLEEP_FAST &&
 	    test_bit(MHI_PCI_DEV_SUSPENDED, &m->status) &&
 	    test_bit(MHI_PCI_DEV_KEEP_D0, &m->status) &&
 	    test_bit(MHI_PCI_DEV_STARTED, &m->status) &&
@@ -2974,6 +3192,8 @@ static const struct dev_pm_ops mhi_pci_pm_ops = {
 	SET_RUNTIME_PM_OPS(mhi_pci_runtime_suspend, mhi_pci_runtime_resume, NULL)
 #ifdef CONFIG_PM_SLEEP
 	.suspend = mhi_pci_suspend,
+	.suspend_noirq = psyche_default_suspend_noirq,
+	.resume_noirq = psyche_default_resume_noirq,
 	.resume = mhi_pci_resume,
 	.freeze = mhi_pci_freeze,
 	.thaw = mhi_pci_restore,
